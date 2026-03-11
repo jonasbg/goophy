@@ -11,6 +11,8 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 )
 
 // OllamaProxy represents a proxy server for Ollama API
@@ -19,6 +21,7 @@ type OllamaProxy struct {
 	targetURL *url.URL
 	apiKey    string
 	server    *http.Server
+	models    *modelCatalogCache
 }
 
 // NewOllamaProxy creates a new Ollama proxy
@@ -39,6 +42,7 @@ func NewOllamaProxy(port, targetURL, apiKey string) (*OllamaProxy, error) {
 		port:      port,
 		targetURL: target,
 		apiKey:    apiKey,
+		models:    newModelCatalogCache(30 * time.Second),
 	}, nil
 }
 
@@ -109,6 +113,8 @@ func (p *OllamaProxy) Start() error {
 	proxy.Transport = &customTransport{
 		originalPath: "",
 		maxRedirects: 10, // Default to 10 redirects, which is Go's default
+		targetURL:    p.targetURL,
+		models:       p.models,
 	}
 
 	// Create a handler function
@@ -121,7 +127,11 @@ func (p *OllamaProxy) Start() error {
 		// For request bodies that may contain model names, read, modify and restore the body
 		if (r.Method == "POST" || r.Method == "DELETE") && (strings.HasSuffix(r.URL.Path, "/api/run") ||
 			strings.HasSuffix(r.URL.Path, "/api/chat") ||
+			strings.HasSuffix(r.URL.Path, "/api/chat/completions") ||
 			strings.HasSuffix(r.URL.Path, "/api/generate") ||
+			strings.HasSuffix(r.URL.Path, "/api/embeddings") ||
+			strings.HasSuffix(r.URL.Path, "/api/message") ||
+			strings.HasSuffix(r.URL.Path, "/api/v1/messages") ||
 			strings.HasSuffix(r.URL.Path, "/api/delete") ||
 			strings.HasSuffix(r.URL.Path, "/api/show")) {
 			if r.Body != nil {
@@ -232,6 +242,8 @@ func (p *OllamaProxy) Stop() error {
 type customTransport struct {
 	originalPath string
 	maxRedirects int // Maximum number of redirects to follow
+	targetURL    *url.URL
+	models       *modelCatalogCache
 }
 
 func (t *customTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -243,12 +255,12 @@ func (t *customTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			if len(via) > 0 {
 				log.Printf("Following redirect: %s -> %s", via[len(via)-1].URL.String(), req.URL.String())
 			}
-			
+
 			// Stop after maxRedirects
 			if len(via) >= t.maxRedirects {
 				return fmt.Errorf("stopped after %d redirects", t.maxRedirects)
 			}
-			
+
 			// Copy headers from the original request
 			for key, vals := range via[0].Header {
 				// Skip headers that are set by the Go stdlib
@@ -257,7 +269,7 @@ func (t *customTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 				}
 				req.Header[key] = vals
 			}
-			
+
 			return nil
 		},
 	}
@@ -276,14 +288,14 @@ func (t *customTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// Store original body for potential reuse
 	var originalBody []byte
-	if req.Body != nil && (req.Method == "POST" && (strings.HasSuffix(req.URL.Path, "/api/run") || strings.HasSuffix(req.URL.Path, "/api/generate"))) {
+	if req.Body != nil && requestMayContainModel(req.Method, req.URL.Path) {
 		// Read and store the body for model name extraction and request retry
 		originalBody, err = io.ReadAll(req.Body)
 		if err != nil {
 			return nil, fmt.Errorf("error reading request body: %w", err)
 		}
 		req.Body.Close()
-		
+
 		// Replace the body for the current request
 		newReq.Body = io.NopCloser(bytes.NewReader(originalBody))
 		newReq.ContentLength = int64(len(originalBody))
@@ -299,131 +311,48 @@ func (t *customTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Log the response status
 	log.Printf("%s %s -> %d", req.Method, req.URL.Path, resp.StatusCode)
 
-	// Handle case where model doesn't exist (for /api/run and /api/generate endpoints)
-	if resp.StatusCode == http.StatusBadRequest && 
-	   (strings.HasSuffix(req.URL.Path, "/api/run") || strings.HasSuffix(req.URL.Path, "/api/generate")) && 
-	   originalBody != nil {
-		
-		// Read the error response body
+	// Read non-success responses so we can inspect and optionally retry.
+	if resp.StatusCode != http.StatusOK && originalBody != nil {
 		respBody, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			log.Printf("Error reading error response body: %v", err)
-			// Restore the response body and return original error
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			return resp, nil
 		}
-		
-		// Check if the error is about a missing model
-		var errorResp map[string]interface{}
-		if err := json.Unmarshal(respBody, &errorResp); err == nil {
-			if errMsg, ok := errorResp["error"].(string); ok && 
-			   (strings.Contains(errMsg, "model not found") || 
-				strings.Contains(errMsg, "no model") || 
-				strings.Contains(errMsg, "model") && strings.Contains(errMsg, "not found")) {
-				
-				// Extract model name from original request
-				var bodyJSON map[string]interface{}
-				modelName := ""
-				if err := json.Unmarshal(originalBody, &bodyJSON); err == nil {
-					// Check model field first, then name field
-					if model, ok := bodyJSON["model"].(string); ok {
-						modelName = model
-					} else if name, ok := bodyJSON["name"].(string); ok {
-						modelName = name
+
+		if isModelNotFoundResponse(resp.StatusCode, respBody) {
+			modelName, err := extractModelName(originalBody)
+			if err == nil && modelName != "" {
+				if rewrittenBody, rewrittenModel, ok := t.rewriteBodyForKnownModel(client, req, originalBody, modelName); ok {
+					log.Printf("Retrying request with rewritten model: %s -> %s", modelName, rewrittenModel)
+					retryResp, err := retryRequest(client, req, rewrittenBody)
+					if err != nil {
+						log.Printf("Error during rewrite retry request: %v", err)
+					} else {
+						log.Printf("Rewrite retry completed with status: %d", retryResp.StatusCode)
+						return retryResp, nil
 					}
 				}
-				
-				if modelName != "" {
+
+				if shouldAttemptOllamaPull(req.URL.Path) {
 					log.Printf("Model '%s' not found. Attempting to pull the model first...", modelName)
-					
-					// Construct the pull request URL
-					pullURL := fmt.Sprintf("%s://%s/api/pull", req.URL.Scheme, req.URL.Host)
-					
-					// Create pull request body
-					pullBody := map[string]interface{}{
-						"name": modelName,
-					}
-					pullJSON, _ := json.Marshal(pullBody)
-					
-					// Create the pull request
-					pullReq, err := http.NewRequest("POST", pullURL, bytes.NewReader(pullJSON))
-					if err != nil {
-						log.Printf("Error creating pull request: %v", err)
-						// Return original error response
-						resp.Body = io.NopCloser(bytes.NewReader(respBody))
-						return resp, nil
-					}
-					
-					// Copy relevant headers
-					pullReq.Header.Set("Content-Type", "application/json")
-					if auth := req.Header.Get("Authorization"); auth != "" {
-						pullReq.Header.Set("Authorization", auth)
-					}
-					
-					log.Printf("Sending pull request for model: %s", modelName)
-					
-					// Execute pull request
-					pullResp, err := client.Do(pullReq)
-					if err != nil {
+					if err := pullModel(client, req, modelName); err != nil {
 						log.Printf("Error during model pull: %v", err)
-						// Return original error response
-						resp.Body = io.NopCloser(bytes.NewReader(respBody))
-						return resp, nil
+					} else {
+						log.Printf("Successfully pulled model: %s. Retrying original request...", modelName)
+						retryResp, err := retryRequest(client, req, originalBody)
+						if err != nil {
+							log.Printf("Error during retry request: %v", err)
+						} else {
+							log.Printf("Retry request completed with status: %d", retryResp.StatusCode)
+							return retryResp, nil
+						}
 					}
-					defer pullResp.Body.Close()
-					
-					// Check if pull was successful
-					if pullResp.StatusCode != http.StatusOK {
-						pullRespBody, _ := io.ReadAll(pullResp.Body)
-						log.Printf("Pull request failed with status %d: %s", pullResp.StatusCode, string(pullRespBody))
-						// Return original error response
-						resp.Body = io.NopCloser(bytes.NewReader(respBody))
-						return resp, nil
-					}
-					
-					// Read pull response body to ensure it completes
-					_, err = io.Copy(io.Discard, pullResp.Body)
-					if err != nil {
-						log.Printf("Error reading pull response: %v", err)
-						// Return original error response
-						resp.Body = io.NopCloser(bytes.NewReader(respBody))
-						return resp, nil
-					}
-					
-					log.Printf("Successfully pulled model: %s. Retrying original request...", modelName)
-					
-					// Recreate the original request
-					retryReq, err := http.NewRequest(req.Method, req.URL.String(), bytes.NewReader(originalBody))
-					if err != nil {
-						log.Printf("Error recreating original request: %v", err)
-						// Return original error response
-						resp.Body = io.NopCloser(bytes.NewReader(respBody))
-						return resp, nil
-					}
-					
-					// Copy all headers from the original request
-					for key, vals := range req.Header {
-						retryReq.Header[key] = vals
-					}
-					
-					// Execute the retry request
-					retryResp, err := client.Do(retryReq)
-					if err != nil {
-						log.Printf("Error during retry request: %v", err)
-						// Return original error response
-						resp.Body = io.NopCloser(bytes.NewReader(respBody))
-						return resp, nil
-					}
-					
-					// Return the retry response
-					log.Printf("Retry request completed with status: %d", retryResp.StatusCode)
-					return retryResp, nil
 				}
 			}
 		}
-		
-		// If we couldn't handle the error, restore the body and return the original response
+
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 	} else if resp.StatusCode != http.StatusOK {
 		// Debug non-200 responses
@@ -466,6 +395,35 @@ func (t *customTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	return resp, nil
+}
+
+func (t *customTransport) rewriteBodyForKnownModel(client *http.Client, req *http.Request, originalBody []byte, originalModel string) ([]byte, string, bool) {
+	if !strings.HasPrefix(originalModel, "openai/") {
+		return nil, "", false
+	}
+
+	strippedModel := strings.TrimPrefix(originalModel, "openai/")
+	if strippedModel == "" {
+		return nil, "", false
+	}
+
+	models, err := t.models.get(client, t.targetURL, modelCatalogAuthHeaders(req.Header))
+	if err != nil {
+		log.Printf("Unable to refresh backend model catalog: %v", err)
+		return nil, "", false
+	}
+
+	if models.contains(originalModel) || !models.contains(strippedModel) {
+		return nil, "", false
+	}
+
+	rewrittenBody, err := rewriteModelNameInBody(originalBody, strippedModel)
+	if err != nil {
+		log.Printf("Unable to rewrite request body for model retry: %v", err)
+		return nil, "", false
+	}
+
+	return rewrittenBody, strippedModel, true
 }
 
 // transformPsResponse transforms the process response from the nested map format to the expected format
@@ -511,4 +469,307 @@ func addDefaultTagToModel(modelName string) string {
 	}
 
 	return modelName
+}
+
+type modelCatalog map[string]struct{}
+
+func (m modelCatalog) contains(model string) bool {
+	_, ok := m[model]
+	return ok
+}
+
+type modelCatalogCache struct {
+	mu        sync.RWMutex
+	models    modelCatalog
+	expiresAt time.Time
+	ttl       time.Duration
+}
+
+func newModelCatalogCache(ttl time.Duration) *modelCatalogCache {
+	return &modelCatalogCache{ttl: ttl}
+}
+
+func (c *modelCatalogCache) get(client *http.Client, baseURL *url.URL, authHeaders map[string]string) (modelCatalog, error) {
+	c.mu.RLock()
+	if time.Now().Before(c.expiresAt) && len(c.models) > 0 {
+		models := c.models
+		c.mu.RUnlock()
+		return models, nil
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if time.Now().Before(c.expiresAt) && len(c.models) > 0 {
+		return c.models, nil
+	}
+
+	models, err := fetchModelCatalog(client, baseURL, authHeaders)
+	if err != nil {
+		return nil, err
+	}
+
+	c.models = models
+	c.expiresAt = time.Now().Add(c.ttl)
+	return c.models, nil
+}
+
+func fetchModelCatalog(client *http.Client, baseURL *url.URL, authHeaders map[string]string) (modelCatalog, error) {
+	models := make(modelCatalog)
+	var errs []string
+
+	endpoints := []struct {
+		path   string
+		parser func([]byte, modelCatalog) error
+	}{
+		{path: "/api/tags", parser: parseOllamaModelCatalog},
+		{path: "/api/models", parser: parseOpenAIModelCatalog},
+		{path: "/v1/models", parser: parseOpenAIModelCatalog},
+	}
+
+	for _, endpoint := range endpoints {
+		req, err := http.NewRequest(http.MethodGet, buildTargetURL(baseURL, endpoint.path), nil)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		for key, value := range authHeaders {
+			req.Header.Set(key, value)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			errs = append(errs, readErr.Error())
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			errs = append(errs, fmt.Sprintf("%s -> %d", endpoint.path, resp.StatusCode))
+			continue
+		}
+		if err := endpoint.parser(body, models); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no models discovered from backend catalog endpoints: %s", strings.Join(errs, "; "))
+	}
+
+	return models, nil
+}
+
+func parseOllamaModelCatalog(body []byte, models modelCatalog) error {
+	var payload struct {
+		Models []struct {
+			Name  string `json:"name"`
+			Model string `json:"model"`
+		} `json:"models"`
+	}
+
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return err
+	}
+
+	for _, model := range payload.Models {
+		if model.Name != "" {
+			models[model.Name] = struct{}{}
+		}
+		if model.Model != "" {
+			models[model.Model] = struct{}{}
+		}
+	}
+
+	return nil
+}
+
+func parseOpenAIModelCatalog(body []byte, models modelCatalog) error {
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return err
+	}
+
+	for _, model := range payload.Data {
+		if model.ID != "" {
+			models[model.ID] = struct{}{}
+		}
+	}
+
+	return nil
+}
+
+func buildTargetURL(baseURL *url.URL, endpointPath string) string {
+	base := strings.TrimSuffix(baseURL.String(), "/")
+	basePath := strings.TrimSuffix(baseURL.Path, "/")
+	if basePath == "" {
+		return base + endpointPath
+	}
+	return strings.TrimSuffix(base, basePath) + basePath + endpointPath
+}
+
+func requestMayContainModel(method, path string) bool {
+	if method != http.MethodPost && method != http.MethodDelete {
+		return false
+	}
+
+	return strings.HasSuffix(path, "/api/run") ||
+		strings.HasSuffix(path, "/api/chat") ||
+		strings.HasSuffix(path, "/api/chat/completions") ||
+		strings.HasSuffix(path, "/api/generate") ||
+		strings.HasSuffix(path, "/api/embeddings") ||
+		strings.HasSuffix(path, "/api/message") ||
+		strings.HasSuffix(path, "/api/v1/messages") ||
+		strings.HasSuffix(path, "/api/delete") ||
+		strings.HasSuffix(path, "/api/show") ||
+		strings.HasSuffix(path, "/v1/chat/completions") ||
+		strings.HasSuffix(path, "/v1/completions") ||
+		strings.HasSuffix(path, "/v1/embeddings") ||
+		strings.HasSuffix(path, "/v1/responses") ||
+		strings.HasSuffix(path, "/messages")
+}
+
+func shouldAttemptOllamaPull(path string) bool {
+	return strings.HasSuffix(path, "/api/run") || strings.HasSuffix(path, "/api/generate")
+}
+
+func extractModelName(body []byte) (string, error) {
+	var payload map[string]interface{}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", err
+	}
+
+	if model, ok := payload["model"].(string); ok && model != "" {
+		return model, nil
+	}
+	if name, ok := payload["name"].(string); ok && name != "" {
+		return name, nil
+	}
+
+	return "", nil
+}
+
+func rewriteModelNameInBody(body []byte, modelName string) ([]byte, error) {
+	var payload map[string]interface{}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+
+	if _, ok := payload["model"].(string); ok {
+		payload["model"] = modelName
+	}
+	if _, ok := payload["name"].(string); ok {
+		payload["name"] = modelName
+	}
+
+	return json.Marshal(payload)
+}
+
+func isModelNotFoundResponse(statusCode int, body []byte) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusNotFound {
+		return false
+	}
+
+	var payload map[string]interface{}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false
+	}
+
+	message := strings.ToLower(extractErrorMessage(payload))
+	if message == "" {
+		return false
+	}
+
+	return strings.Contains(message, "model not found") ||
+		strings.Contains(message, "unknown model") ||
+		strings.Contains(message, "does not exist") ||
+		(strings.Contains(message, "model") && strings.Contains(message, "not found")) ||
+		strings.Contains(message, "no model")
+}
+
+func extractErrorMessage(payload map[string]interface{}) string {
+	if msg, ok := payload["error"].(string); ok {
+		return msg
+	}
+	if errObj, ok := payload["error"].(map[string]interface{}); ok {
+		if msg, ok := errObj["message"].(string); ok {
+			return msg
+		}
+		if code, ok := errObj["code"].(string); ok {
+			return code
+		}
+	}
+	if msg, ok := payload["message"].(string); ok {
+		return msg
+	}
+
+	return ""
+}
+
+func modelCatalogAuthHeaders(headers http.Header) map[string]string {
+	authHeaders := make(map[string]string)
+
+	if auth := headers.Get("Authorization"); auth != "" {
+		authHeaders["Authorization"] = auth
+	}
+	if apiKey := headers.Get("x-api-key"); apiKey != "" {
+		authHeaders["x-api-key"] = apiKey
+	}
+
+	return authHeaders
+}
+
+func retryRequest(client *http.Client, req *http.Request, body []byte) (*http.Response, error) {
+	retryReq, err := http.NewRequest(req.Method, req.URL.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+
+	for key, vals := range req.Header {
+		retryReq.Header[key] = vals
+	}
+	retryReq.ContentLength = int64(len(body))
+	retryReq.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
+
+	return client.Do(retryReq)
+}
+
+func pullModel(client *http.Client, req *http.Request, modelName string) error {
+	pullBody := map[string]interface{}{"name": modelName}
+	pullJSON, _ := json.Marshal(pullBody)
+
+	pullReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s://%s/api/pull", req.URL.Scheme, req.URL.Host), bytes.NewReader(pullJSON))
+	if err != nil {
+		return err
+	}
+
+	pullReq.Header.Set("Content-Type", "application/json")
+	if auth := req.Header.Get("Authorization"); auth != "" {
+		pullReq.Header.Set("Authorization", auth)
+	}
+
+	pullResp, err := client.Do(pullReq)
+	if err != nil {
+		return err
+	}
+	defer pullResp.Body.Close()
+
+	if pullResp.StatusCode != http.StatusOK {
+		pullRespBody, _ := io.ReadAll(pullResp.Body)
+		return fmt.Errorf("pull request failed with status %d: %s", pullResp.StatusCode, string(pullRespBody))
+	}
+
+	_, err = io.Copy(io.Discard, pullResp.Body)
+	return err
 }
